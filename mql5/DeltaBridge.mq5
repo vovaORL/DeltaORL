@@ -1,6 +1,6 @@
 // Bid chart transport; legacy 1.00 historical/live side classifiers are preserved.
 #property copyright "DeltaORL"
-#property version "1.20"
+#property version "1.22"
 #include "DeltaBridgeCore.mqh"
 input string InpServerIP = "127.0.0.1";
 input int InpServerPort = 9190;
@@ -19,12 +19,21 @@ string g_commands = "", g_session = "";
 bool g_ready = false;
 int g_audit = INVALID_HANDLE, g_events = INVALID_HANDLE;
 long g_sequence = 0, g_sourceSequence = 0, g_sent = 0, g_invalid = 0;
+// Replay uses its own cursor and classifier; live state is never changed.
+bool g_replayActive = false, g_replayEventPending = false;
+long g_replayFrom = 0, g_replayEnd = 0, g_replayChunkEnd = 0, g_replayTotal = 0, g_replayLast = 0, g_replaySource = 0;
+ulong g_replayStarted = 0, g_replayCopyUs = 0, g_replaySendUs = 0, g_replayFormatUs = 0;
+int g_replayMinutes = 0;
+int g_replayOffset = 0;
+MqlTick g_replayChunk[];
+LegacySideState g_replaySide;
 
 void CloseSocket()
 {
    if(g_socket != INVALID_HANDLE) SocketClose(g_socket);
    g_socket = INVALID_HANDLE;
    g_ready = false;
+   g_replayActive = false; ArrayResize(g_replayChunk, 0);
 }
 bool AuditEvent(const string event, const string detail)
 {
@@ -68,10 +77,9 @@ string SideSource(const MqlTick &tick, const int side)
    if((tick.flags & (TICK_FLAG_BUY | TICK_FLAG_SELL)) != 0) return "trade_flag";
    return side == 0 ? "unknown" : "heuristic";
 }
-string FormatTickLine(const MqlTick &tick, const int side)
+string FormatTickLine(const MqlTick &tick, const int side, const bool replay = false)
 {
-   return StringFormat("TICK;%s;%I64d;%.12f;%.8f;%d;%.12f;%.12f;%u\n", _Symbol,
-                       tick.time_msc, ChartPrice(tick), LegacyVolume(tick), side, tick.bid, tick.ask, tick.flags);
+   return StringFormat("%s;%s;%I64d;%.12f;%.8f;%d;%.12f;%.12f;%u\n", replay ? "HIST_TICK" : "TICK", _Symbol, tick.time_msc, ChartPrice(tick), LegacyVolume(tick), side, tick.bid, tick.ask, tick.flags);
 }
 bool AuditTick(const MqlTick &tick, const int side, const string phase, const bool valid)
 {
@@ -204,6 +212,7 @@ bool SendHistoricalTicks()
 }
 bool BeginSession()
 {
+   if(g_replayActive) { g_replayActive = false; ArrayResize(g_replayChunk, 0); if(!SendText("HIST_ERROR;MT5 session changed\n")) return false; }
    g_ready = false;
    g_cursorMs = 0; g_readThrough = 0; ArrayResize(g_boundary, 0);
    ResetLegacySide(g_historySide); ResetLegacySide(g_liveSide);
@@ -214,7 +223,9 @@ bool BeginSession()
    if(SymbolInfoInteger(_Symbol, SYMBOL_CHART_MODE) != SYMBOL_CHART_MODE_BID || !MathIsValidNumber(step) || step <= 0)
       return FailSession("requires_Bid_chart_and_valid_broker_tick_size");
    if(!AuditEvent("session", StringFormat("symbol=%s;digits=%d;point=%.12f;tick_size=%.12f;chart=Bid", _Symbol, _Digits, _Point, step))) return false;
-   if(!SendText("INFO;" + AccountInfoString(ACCOUNT_COMPANY) + " (DeltaBridge 1.20 Bid;session=" + g_session + ")\n")) return false;
+   if(!SendText("HIST_CAP;2\n")) return false;
+   if(!SendText("HIST_IDENTITY;" + AccountInfoString(ACCOUNT_COMPANY) + ";" + AccountInfoString(ACCOUNT_SERVER) + "\n")) return false;
+   if(!SendText("INFO;" + AccountInfoString(ACCOUNT_COMPANY) + " (DeltaBridge 1.22 Bid;session=" + g_session + ")\n")) return false;
    if(!SendText(StringFormat("HELLO;%s;%.12f;%d\n", _Symbol, step, _Digits))) return false;
    return SendHistoricalTicks();
 }
@@ -271,6 +282,88 @@ void SendLiveTicks()
    g_readThrough = to;
    if(g_audit != INVALID_HANDLE) FileFlush(g_audit);
 }
+// Ten UTC minutes per CopyTicksRange call, with bounded transport batches.
+// Inclusive windows never overlap, so equal-millisecond records stay together.
+void StartReplay(const string command)
+{
+   int separator = StringFind(command, ";");
+   if(!g_ready || g_replayActive || separator < 0)
+   {
+      SendText("HIST_ERROR;Replay unavailable or already loading\n");
+      return;
+   }
+   long start = StringToInteger(StringSubstr(command, separator + 1));
+   if(start <= 0 || start % 86400000 != 0)
+   {
+      SendText("HIST_ERROR;Invalid UTC day\n");
+      return;
+   }
+   g_replayFrom = start; g_replayEnd = start + 86400000 - 1;
+   g_replayChunkEnd = start - 1; g_replayTotal = 0; g_replayLast = 0; g_replayOffset = 0;
+   ArrayResize(g_replayChunk, 0); ResetLegacySide(g_replaySide); g_replayActive = true;
+   g_replayStarted = GetTickCount64(); g_replayCopyUs = 0; g_replaySendUs = 0; g_replayFormatUs = 0; g_replayMinutes = 0; g_replaySource = 0;
+   AuditEvent("replay_start", StringFormat("symbol=%s;command=%s", _Symbol, command));
+}
+void ReplayError(const string message)
+{
+   g_replayActive = false; ArrayResize(g_replayChunk, 0);
+   AuditEvent("replay_error", StringFormat("minutes=%d;source=%I64d;sent=%I64d;elapsed_ms=%I64u;error=%s", g_replayMinutes, g_replaySource, g_replayTotal, GetTickCount64() - g_replayStarted, message));
+   SendText("HIST_ERROR;" + message + "\n");
+}
+void SendReplayChunk()
+{
+   if(!g_replayActive || !g_ready) return;
+   if(g_replayChunkEnd < g_replayFrom)
+   {
+      g_replayChunkEnd = MathMin(g_replayFrom + 600000 - 1, g_replayEnd);
+      ResetLastError();
+      ulong copyStarted = GetMicrosecondCount();
+      int count = CopyTicksRange(_Symbol, g_replayChunk, COPY_TICKS_ALL, (ulong)g_replayFrom, (ulong)g_replayChunkEnd);
+      g_replayCopyUs += GetMicrosecondCount() - copyStarted;
+      int error = GetLastError();
+      if(count < 0 || error != 0 || count != ArraySize(g_replayChunk)) { ReplayError(StringFormat("CopyTicksRange from=%I64d count=%d error=%d", g_replayFrom, count, error)); return; }
+      g_replaySource += count;
+      for(int i = 0; i < count; i++)
+      {
+         long stamp = g_replayChunk[i].time_msc;
+         if(stamp < g_replayFrom || stamp > g_replayChunkEnd || stamp < g_replayLast || !ValidBidTick(g_replayChunk[i]))
+         { ReplayError("Invalid replay tick or order"); return; }
+         g_replayLast = stamp;
+      }
+      g_replayOffset = 0;
+      if(!SendText(StringFormat("HIST_BEGIN;%I64d;%I64d;%d\n", g_replayFrom, g_replayChunkEnd, count))) return;
+   }
+   int count = ArraySize(g_replayChunk);
+   int size = MathMin(1000, count - g_replayOffset);
+   string batch = "";
+   ulong formatStarted = GetMicrosecondCount();
+   for(int i = 0; i < size; i++)
+   {
+      MqlTick tick = g_replayChunk[g_replayOffset + i];
+      int side = DetermineHistoricalSideLegacy(tick, g_replaySide);
+      batch += FormatTickLine(tick, side, true);
+   }
+   g_replayFormatUs += GetMicrosecondCount() - formatStarted;
+   ulong sendStarted = GetMicrosecondCount();
+   if(size > 0 && !SendText(batch)) return;
+   g_replaySendUs += GetMicrosecondCount() - sendStarted;
+   g_replayOffset += size; g_replayTotal += size;
+   if(g_replayOffset == count)
+   {
+      if(!SendText(StringFormat("HIST_END;%d\n", count))) return;
+      ArrayResize(g_replayChunk, 0);
+      g_replayFrom = g_replayChunkEnd + 1;
+      g_replayMinutes += 10;
+      if(g_replayMinutes % 60 == 0)
+         AuditEvent("replay_progress", StringFormat("minutes=%d;source=%I64d;sent=%I64d;elapsed_ms=%I64u;last_error=0", g_replayMinutes, g_replaySource, g_replayTotal, GetTickCount64() - g_replayStarted));
+      if(g_replayFrom > g_replayEnd)
+      {
+         g_replayActive = false;
+         AuditEvent("replay_complete", StringFormat("minutes=%d;source=%I64d;sent=%I64d;elapsed_ms=%I64u;copy_us=%I64u;format_us=%I64u;send_us=%I64u;last_error=0", g_replayMinutes, g_replaySource, g_replayTotal, GetTickCount64() - g_replayStarted, g_replayCopyUs, g_replayFormatUs, g_replaySendUs));
+         SendText(StringFormat("HIST_READY;%I64d\n", g_replayTotal));
+      }
+   }
+}
 void ReadCommands()
 {
    uint available = SocketIsReadable(g_socket);
@@ -285,7 +378,14 @@ void ReadCommands()
    {
       string line = StringSubstr(g_commands, 0, end);
       g_commands = StringSubstr(g_commands, end + 1);
-      if(StringFind(line, "SWITCH;") == 0)
+      if(line == "HISTORY_CANCEL")
+      {
+         g_replayActive = false; ArrayResize(g_replayChunk, 0);
+         AuditEvent("replay_cancel", StringFormat("minutes=%d;source=%I64d;sent=%I64d;elapsed_ms=%I64u", g_replayMinutes, g_replaySource, g_replayTotal, GetTickCount64() - g_replayStarted));
+         SendText("HIST_CANCELLED\n");
+      }
+      else if(StringFind(line, "HISTORY;") == 0) StartReplay(StringSubstr(line, 8));
+      else if(StringFind(line, "SWITCH;") == 0)
       {
          string symbol = StringSubstr(line, 7);
          if(!SymbolSelect(symbol, true)) SendText("ERROR;" + symbol + ";Символ недоступний у MT5.\n");
@@ -332,6 +432,22 @@ void OnDeinit(const int reason)
    if(g_audit != INVALID_HANDLE) FileClose(g_audit);
    if(g_events != INVALID_HANDLE) FileClose(g_events);
 }
+void DrainReplay()
+{
+   ulong started = GetTickCount64();
+   for(int i = 0; i < 256 && g_replayActive && GetTickCount64() - started < 40; i++)
+      SendReplayChunk();
+   if(g_replayActive && !g_replayEventPending)
+      g_replayEventPending = EventChartCustom(ChartID(), 0, 0, 0.0, "DeltaORL.Replay");
+}
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id != CHARTEVENT_CUSTOM || sparam != "DeltaORL.Replay") return;
+   g_replayEventPending = false;
+   if(!g_replayActive || g_socket == INVALID_HANDLE || !SocketIsConnected(g_socket)) return;
+   ReadCommands();
+   DrainReplay();
+}
 void OnTimer()
 {
    if(g_socket == INVALID_HANDLE || !SocketIsConnected(g_socket))
@@ -345,5 +461,6 @@ void OnTimer()
    }
    ReadCommands();
    SendLiveTicks();
+   DrainReplay();
 }
 void OnTick() { SendLiveTicks(); }

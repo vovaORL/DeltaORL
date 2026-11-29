@@ -3,6 +3,7 @@ import { ClusterDisplayMode, EngineStats, ChartTemplate, BUILTIN_TEMPLATES } fro
 import { BarChart2, Activity, Layers, Sliders, AlignVerticalJustifyStart, BarChart3, FolderOpen, Search, ChevronDown, Clock, Palette, Bookmark, Check } from 'lucide-react';
 
 interface HeaderProps {
+  replayControl?: React.ReactNode;
   currentSymbol: string;
   onOpenSymbolSearch: () => void;
   timeframe: number;
@@ -79,6 +80,7 @@ const ALL_TIMEFRAMES = [
 ];
 
 export const Header: React.FC<HeaderProps> = ({
+  replayControl,
   currentSymbol,
   onOpenSymbolSearch,
   timeframe,
@@ -382,6 +384,7 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Right: Status & Settings (Ultra Compact & Emblem Palette) */}
       <div className="header-right">
+        {replayControl}
         {/* MT5 Status */}
         <div
           className="status-pill"

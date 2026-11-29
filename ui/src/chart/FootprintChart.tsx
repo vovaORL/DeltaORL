@@ -8,6 +8,7 @@ interface FootprintChartProps {
   tickSize: number;
   symbol: string;
   timeframe: number;
+  replayMode: boolean;
   displayMode: ClusterDisplayMode;
   showCVD: boolean;
   showRSI: boolean;
@@ -31,6 +32,8 @@ interface MeasureState {
   currentPrice: number;
   currentCandleTime: number;
 }
+
+const TIME_AXIS_HEIGHT = 24;
 
 type PanelResizeTarget = 'VOLUME' | 'CVD' | 'RSI' | 'STOCH' | null;
 
@@ -60,6 +63,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
   tickSize,
   symbol,
   timeframe,
+  replayMode,
   displayMode,
   showCVD,
   showRSI,
@@ -88,7 +92,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
   });
 
   // Auto-scroll state for UI toggle
-  const [isAutoScroll, setIsAutoScroll] = useState<boolean>(true);
+  const [, setIsAutoScroll] = useState<boolean>(true);
 
   // Track previous symbol, timeframe and candles metadata for reliable auto-centering
   const lastFittedRef = useRef<{ symbol: string; timeframe: number; firstTime: number; lastTime: number; candleCount: number }>({
@@ -98,6 +102,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
     lastTime: 0,
     candleCount: 0
   });
+  const lastReplayModeRef = useRef(replayMode);
 
   // Crosshair coordinates in mutable ref
   const crosshairRef = useRef<{ x: number; y: number; price: number } | null>(null);
@@ -156,7 +161,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
     const cvdH = p.showCVD ? indH.cvd : 0;
     const rsiH = p.showRSI ? indH.rsi : 0;
     const stochH = p.showStochastic ? indH.stoch : 0;
-    const bottomTotal = volH + cvdH + rsiH + stochH;
+    const bottomTotal = volH + cvdH + rsiH + stochH + TIME_AXIS_HEIGHT;
     const chartH = Math.max(80, height - bottomTotal);
 
     const dividers: { type: 'VOLUME' | 'CVD' | 'RSI' | 'STOCH'; y: number }[] = [];
@@ -193,7 +198,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
     const cvdHeight = p.showCVD ? indH.cvd : 0;
     const rsiHeight = p.showRSI ? indH.rsi : 0;
     const stochHeight = p.showStochastic ? indH.stoch : 0;
-    const chartHeight = Math.max(100, containerH - volumeHeight - cvdHeight - rsiHeight - stochHeight);
+    const chartHeight = Math.max(100, containerH - volumeHeight - cvdHeight - rsiHeight - stochHeight - TIME_AXIS_HEIGHT);
     const priceScaleWidth = 64;
 
     const candlePitch = vp.candleWidth + vp.candleSpacing;
@@ -236,6 +241,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
       const tfChanged = prev.timeframe !== timeframe;
       const dataReset = candles.length < prev.candleCount || first.time < prev.firstTime || Math.abs(candles.length - prev.candleCount) > 4;
       const isInitial = viewportRef.current.centerPrice === 0;
+      const modeChanged = lastReplayModeRef.current !== replayMode;
 
       // Detect if latest candle is off-screen
       const vp = viewportRef.current;
@@ -243,13 +249,27 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
       const chartH = rect ? rect.height : 600;
       const isOffscreen = vp.autoScroll && (vp.centerPrice === 0 || (latest.c > 0 && Math.abs(latest.c - vp.centerPrice) * vp.priceScale > chartH * 0.75));
 
-      if (symbolChanged || tfChanged || dataReset || isInitial || isOffscreen) {
+      if (symbolChanged || tfChanged || isInitial || modeChanged) {
+        if (replayMode) {
+          const width = containerRef.current?.clientWidth || 1200;
+          const p = propsRef.current;
+          const profile = p.showHorizontalProfile ? (p.chartTheme.horizontalProfileWidth || 100) : 0;
+          const pitch = Math.max(1, width - 64 - profile - 25) / Math.max(1, 86400 / Math.max(1, timeframe));
+          vp.candleWidth = pitch / 1.38;
+          vp.candleSpacing = pitch - vp.candleWidth;
+        } else {
+          vp.candleWidth = 68;
+          vp.candleSpacing = 26;
+        }
+      }
+      if (symbolChanged || tfChanged || isInitial || modeChanged || isOffscreen || (dataReset && (replayMode || vp.autoScroll))) {
         calculateAutoFit(candles);
         setIsAutoScroll(true);
       }
       lastFittedRef.current = { symbol, timeframe, firstTime: first.time, lastTime: latest.time, candleCount: candles.length };
+      lastReplayModeRef.current = replayMode;
     }
-  }, [candles, symbol, timeframe, calculateAutoFit]);
+  }, [candles, symbol, timeframe, replayMode, calculateAutoFit]);
 
   // Main high-performance render loop
   const render = useCallback(() => {
@@ -292,7 +312,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
     const cvdHeight = p.showCVD ? indH.cvd : 0;
     const rsiHeight = p.showRSI ? indH.rsi : 0;
     const stochHeight = p.showStochastic ? indH.stoch : 0;
-    const chartHeight = Math.max(80, height - volumeHeight - cvdHeight - rsiHeight - stochHeight);
+    const chartHeight = Math.max(80, height - volumeHeight - cvdHeight - rsiHeight - stochHeight - TIME_AXIS_HEIGHT);
     const chartCenterY = chartHeight / 2;
 
     // Layout Widths (Price Scale & Profile)
@@ -1255,6 +1275,35 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
       ctx.stroke();
     }
 
+    // Time labels use the same candle coordinates as the chart and UTC everywhere.
+    const axisY = height - TIME_AXIS_HEIGHT;
+    ctx.fillStyle = '#10141c';
+    ctx.fillRect(0, axisY, width, TIME_AXIS_HEIGHT);
+    ctx.strokeStyle = '#303847';
+    ctx.beginPath(); ctx.moveTo(0, axisY + 0.5); ctx.lineTo(width, axisY + 0.5); ctx.stroke();
+    ctx.font = '10px JetBrains Mono, monospace';
+    ctx.fillStyle = '#94a3b8'; ctx.textAlign = 'center';
+    const labelEvery = Math.max(1, Math.ceil(90 / candlePitch));
+    currentCandles.forEach((c, index) => {
+      if (index % labelEvery !== 0) return;
+      const x = vp.offsetX - (totalCandles - 1 - index) * candlePitch + vp.candleWidth / 2;
+      if (x < chartStartX + 20 || x > chartEndX - 20) return;
+      const time = new Date(c.time * 1000);
+      const label = p.timeframe >= 86400 ? time.toISOString().slice(5, 10) : time.toISOString().slice(11, 16);
+      ctx.fillText(label, x, axisY + 16);
+    });
+    ctx.textAlign = 'center'; ctx.fillText('UTC', chartEndX + priceScaleWidth / 2, axisY + 16);
+    if (crosshair && crosshair.x >= chartStartX && crosshair.x < chartEndX) {
+      const index = Math.round(totalCandles - 1 - (vp.offsetX + vp.candleWidth / 2 - crosshair.x) / candlePitch);
+      const selected = currentCandles[index];
+      if (selected) {
+        const label = new Date(selected.time * 1000).toISOString().slice(0, 16).replace('T', ' ');
+        const x = Math.max(chartStartX + 53, Math.min(chartEndX - 53, crosshair.x));
+        ctx.fillStyle = '#334155'; ctx.fillRect(x - 53, axisY + 2, 106, TIME_AXIS_HEIGHT - 4);
+        ctx.fillStyle = '#ffffff'; ctx.fillText(label, x, axisY + 16);
+      }
+    }
+
     // 10. Interactive Crosshair (Smooth Hardware Coordinates)
     if (crosshair) {
       ctx.strokeStyle = theme.crosshairColor || 'rgba(255, 255, 255, 0.25)';
@@ -1264,26 +1313,29 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
       // Vertical line
       ctx.beginPath();
       ctx.moveTo(crosshair.x, 0);
-      ctx.lineTo(crosshair.x, height);
+      ctx.lineTo(crosshair.x, axisY);
       ctx.stroke();
 
-      // Horizontal line
-      ctx.beginPath();
-      ctx.moveTo(chartStartX, crosshair.y);
-      ctx.lineTo(chartEndX, crosshair.y);
-      ctx.stroke();
+      // Price crosshair applies only to the price pane.
+      if (crosshair.y < chartHeight) {
+        ctx.beginPath();
+        ctx.moveTo(chartStartX, crosshair.y);
+        ctx.lineTo(chartEndX, crosshair.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Price Badge on right axis (Sleek dark pill with 1px border)
+        ctx.fillStyle = '#181C26';
+        ctx.fillRect(chartEndX + 1, crosshair.y - 8, priceScaleWidth - 1, 16);
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(chartEndX + 1, crosshair.y - 8, priceScaleWidth - 1, 16);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 9px JetBrains Mono, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(crosshair.price.toFixed(p.tickSize < 0.001 ? 5 : 2), chartEndX + priceScaleWidth / 2, crosshair.y + 3.5);
+      }
       ctx.setLineDash([]);
-
-      // Price Badge on right axis (Sleek dark pill with 1px border)
-      ctx.fillStyle = '#181C26';
-      ctx.fillRect(chartEndX + 1, crosshair.y - 8, priceScaleWidth - 1, 16);
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(chartEndX + 1, crosshair.y - 8, priceScaleWidth - 1, 16);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 9px JetBrains Mono, monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(crosshair.price.toFixed(p.tickSize < 0.001 ? 5 : 2), chartEndX + priceScaleWidth / 2, crosshair.y + 3.5);
     }
 
     // 11. Render TradingView 1:1 Shift Measure Tool (Линейка)
@@ -1504,7 +1556,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
     const cvdHeight = p.showCVD ? indH.cvd : 0;
     const rsiHeight = p.showRSI ? indH.rsi : 0;
     const stochHeight = p.showStochastic ? indH.stoch : 0;
-    const bottomPanelsHeight = volumeHeight + cvdHeight + rsiHeight + stochHeight;
+    const bottomPanelsHeight = volumeHeight + cvdHeight + rsiHeight + stochHeight + TIME_AXIS_HEIGHT;
     const chartHeight = Math.max(80, height - bottomPanelsHeight);
     const chartCenterY = chartHeight / 2;
 
@@ -1563,7 +1615,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
       const cvdHeight = p.showCVD ? indH.cvd : 0;
       const rsiHeight = p.showRSI ? indH.rsi : 0;
       const stochHeight = p.showStochastic ? indH.stoch : 0;
-      const bottomPanelsHeight = volumeHeight + cvdHeight + rsiHeight + stochHeight;
+      const bottomPanelsHeight = volumeHeight + cvdHeight + rsiHeight + stochHeight + TIME_AXIS_HEIGHT;
       const chartHeight = Math.max(80, height - bottomPanelsHeight);
       const chartCenterY = chartHeight / 2;
       const vp = viewportRef.current;
@@ -1633,7 +1685,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
 
         dragModeRef.current = 'PRICE_SCALE';
         if (canvasRef.current) canvasRef.current.style.cursor = 'ns-resize';
-      } else if (y >= height - bottomPanelsHeight) {
+      } else if (y >= height - TIME_AXIS_HEIGHT) {
         dragModeRef.current = 'TIME_SCALE';
         if (canvasRef.current) canvasRef.current.style.cursor = 'ew-resize';
       } else {
@@ -1663,7 +1715,7 @@ export const FootprintChart: React.FC<FootprintChartProps> = ({
     const cvdHeight = p.showCVD ? indH.cvd : 0;
     const rsiHeight = p.showRSI ? indH.rsi : 0;
     const stochHeight = p.showStochastic ? indH.stoch : 0;
-    const bottomPanelsHeight = volumeHeight + cvdHeight + rsiHeight + stochHeight;
+    const bottomPanelsHeight = volumeHeight + cvdHeight + rsiHeight + stochHeight + TIME_AXIS_HEIGHT;
     const chartHeight = Math.max(80, height - bottomPanelsHeight);
     const chartCenterY = chartHeight / 2;
 

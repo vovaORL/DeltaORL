@@ -150,6 +150,7 @@ void MT5Receiver::server_loop() {
     auto rate_time = std::chrono::steady_clock::now();
     int64_t previous = total_ticks_;
     std::string buffer;
+    std::chrono::steady_clock::duration history_processing{};
     while (running_) {
         SOCKET client;
         { std::lock_guard lock(client_mutex_); client = client_sock_; }
@@ -178,8 +179,8 @@ void MT5Receiver::server_loop() {
                     BOOL yes = TRUE;
                     setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof(yes));
                     { std::lock_guard lock(client_mutex_); client_sock_ = accepted; }
-                    { std::lock_guard lock(state_mutex_); broker_info_ = "MT5"; connected_symbol_.clear(); }
-                    buffer.clear(); client_connected_ = true;
+                    { std::lock_guard lock(state_mutex_); broker_info_ = "MT5"; connected_symbol_.clear(); history_broker_.clear(); history_server_.clear(); }
+                    buffer.clear(); history_processing = {}; history_supported_ = false; history_protocol_ = 0; client_connected_ = true;
                     if (connection_cb_) connection_cb_(true);
                 }
             }
@@ -194,8 +195,15 @@ void MT5Receiver::server_loop() {
                     std::string line = buffer.substr(begin, end - begin); begin = end + 1;
                     if (!line.empty() && line.back() == '\r') line.pop_back();
                     if (line.size() <= 65536) {
+                        const bool history_tick = line.rfind("HIST_TICK;", 0) == 0;
+                        const auto processing_start = history_tick ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         try { parse_line(line); }
-                        catch (const std::exception& e) { std::cerr << "[MT5Receiver] Ignored malformed message: " << e.what() << '\n'; }
+                        catch (const std::exception& e) { std::cerr << "[MT5Receiver] Ignored malformed message: " << e.what() << '\n'; if (line.rfind("HIST_", 0) == 0 && history_error_cb_) history_error_cb_("Malformed history message"); }
+                        if (history_tick) history_processing += std::chrono::steady_clock::now() - processing_start;
+                        if (line.rfind("HIST_READY;", 0) == 0 || line.rfind("HIST_ERROR;", 0) == 0 || line == "HIST_CANCELLED") {
+                            std::cout << "[Replay] tick_processing_us=" << std::chrono::duration_cast<std::chrono::microseconds>(history_processing).count() << std::endl;
+                            history_processing = {};
+                        }
                     }
                 }
                 buffer.erase(0, begin);
@@ -203,7 +211,7 @@ void MT5Receiver::server_loop() {
             }
             if (disconnected) {
                 { std::lock_guard lock(client_mutex_); closesocket(client_sock_); client_sock_ = INVALID_SOCKET; }
-                client_connected_ = false; ticks_per_sec_ = 0;
+                client_connected_ = false; history_supported_ = false; history_protocol_ = 0; ticks_per_sec_ = 0;
                 if (connection_cb_) connection_cb_(false);
             }
         }
@@ -216,14 +224,26 @@ void MT5Receiver::parse_line(const std::string& line) {
     auto fields = split(line, ';');
     if (fields.empty()) return;
     const auto& kind = fields[0];
-    if (kind == "TICK" && (fields.size() == 8 || fields.size() == 9)) {
+    if ((kind == "TICK" || kind == "HIST_TICK") && (fields.size() == 8 || fields.size() == 9)) {
         Tick tick;
         tick.symbol = fields[1]; tick.time_msc = number<int64_t>(fields[2]); tick.price = number<double>(fields[3]); tick.volume = number<double>(fields[4]);
         int side = number<int>(fields[5]); tick.side = side == 1 ? TradeSide::Buy : (side == -1 ? TradeSide::Sell : TradeSide::Unknown);
         tick.bid = number<double>(fields[6]); tick.ask = number<double>(fields[7]);
         if (fields.size() == 9) { tick.flags = number<uint32_t>(fields[8]); tick.has_flags = true; }
-        if (tick.price <= 0 || tick.volume <= 0 || tick.time_msc <= 0) return;
-        ++total_ticks_; if (tick_cb_) tick_cb_(tick);
+        if (tick.price <= 0 || tick.volume <= 0 || tick.time_msc <= 0) { if (kind == "HIST_TICK" && history_error_cb_) history_error_cb_("Invalid historical tick"); return; }
+        if (kind == "HIST_TICK" && history_protocol_ == 2 && !tick.has_flags) { if (history_error_cb_) history_error_cb_("Historical tick has no flags"); return; }
+        if (kind == "HIST_TICK") { if (history_tick_cb_) history_tick_cb_(tick); }
+        else { ++total_ticks_; if (tick_cb_) tick_cb_(tick); }
+    } else if (kind == "HIST_CAP") {
+        history_protocol_ = fields.size() == 2 ? number<int>(fields[1]) : 1;
+        history_supported_ = history_protocol_ == 1 || history_protocol_ == 2;
+    } else if (kind == "HIST_BEGIN" || kind == "HIST_END" || kind == "HIST_READY" || kind == "HIST_CANCELLED") {
+        if (history_protocol_ == 2 && history_control_cb_) history_control_cb_(line);
+        else if (kind == "HIST_READY" && history_ready_cb_) history_ready_cb_();
+    } else if (kind == "HIST_ERROR" && fields.size() >= 2) {
+        if (history_error_cb_) history_error_cb_(line.substr(11));
+    } else if (kind == "HIST_IDENTITY" && fields.size() == 3) {
+        std::lock_guard lock(state_mutex_); history_broker_ = fields[1]; history_server_ = fields[2];
     } else if (kind == "HELLO" && fields.size() >= 4) {
         double step = number<double>(fields[2]); int digits = number<int>(fields[3]);
         if (fields[1].empty() || step <= 0 || digits < 0 || digits > 12) return;

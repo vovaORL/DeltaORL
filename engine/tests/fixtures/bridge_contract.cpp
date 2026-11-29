@@ -2,12 +2,13 @@
 #include "legacy_reference.hpp"
 #include <random>
 #include <fstream>
+#include <chrono>
 void require(bool condition,const char*message){if(!condition)throw std::runtime_error(message);}
 MqlTick tick(long ms,double bid=1.10001,double ask=1.10003){ms+=1794480000000;MqlTick t;t.time=ms/1000;t.time_msc=ms;t.bid=bid;t.ask=ask;t.volume=0;t.flags=2;return t;}
 int ticks_in_wire(){int n=0;for(size_t i=0;(i=wire.find("TICK;",i))!=string::npos;i+=5)n++;return n;}
 void reset(){
- append_on_boundary=false;mutate_on_boundary=false;source.clear();wire.clear();events.clear();copy_error=0;send_budget=-1;send_chunk=10000000;latest_ms=0;
- g_socket=1;connected=true;g_ready=false;g_cursorMs=0;g_readThrough=0;g_boundary.clear();
+ clock_step=0;append_on_boundary=false;mutate_on_boundary=false;source.clear();wire.clear();incoming.clear();g_commands="";events.clear();copy_error=0;send_budget=-1;send_chunk=10000000;latest_ms=0;
+ g_socket=1;connected=true;g_ready=false;g_replayActive=false;g_replayEventPending=false;custom_events=0;g_replayChunk.clear();g_cursorMs=0;g_readThrough=0;g_boundary.clear();
  InpHistoryDays=1;InpAudit=true;
 }
 int main(int argc,char**argv){try{
@@ -53,9 +54,54 @@ int main(int argc,char**argv){try{
  reset();for(int i=0;i<200010;i++)source.push_back(tick(900000));
  require(BeginSession()&&ArraySize(g_boundary)==200010,"whole boundary retained beyond history cap");
  unchanged=wire;SendLiveTicks();require(wire==unchanged,"capped identical prefix not resent");source.push_back(tick(900000));SendLiveTicks();require(g_sent==200001,"new identical record after capped history retained");
+ // Replay transfers every source tick, preserves same-millisecond order and flags,
+ // and leaves the separate live cursor and classifier untouched.
+ reset();
+ const long replayStart=1704153600000;
+ for(int i=0;i<300005;i++){auto t=tick(0);t.time_msc=replayStart+i/4;t.time=t.time_msc/1000;t.flags=i%2?4:2;source.push_back(t);}
+ g_ready=true;g_cursorMs=source.back().time_msc;g_boundary={source.back()};
+ auto liveCursor=g_cursorMs;ResetLegacySide(g_liveSide);
+ auto benchStart=std::chrono::steady_clock::now(); int copyBefore=copy_calls;
+ StartReplay("2024-01-02;1704153600000");
+ require(g_replayActive,"replay starts");
+ for(int i=0;g_replayActive&&i<3000;i++) SendReplayChunk();
+ require(!g_replayActive&&g_replayTotal==300005,"replay exceeds old limit");
+ std::cout << "Replay shim: ticks=" << g_replayTotal << " copy_calls=" << copy_calls-copyBefore << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-benchStart).count() << "\n";
+ require(wire.find("HIST_READY;300005\n")!=string::npos,"replay count confirmed");
+ require(wire.find(";4\nHIST_TICK;")!=string::npos,"ask flags preserved");
+ require(g_cursorMs==liveCursor&&!g_liveSide.has_previous,"replay keeps live state");
+ if(argc>=3){std::ofstream output(argv[2]);output<<wire;}
+ reset();
+ for(int i=0;i<1001;i++){auto t=tick(0);t.time_msc=replayStart+i;t.time=t.time_msc/1000;source.push_back(t);}
+ g_ready=true;g_cursorMs=source.back().time_msc;g_boundary={source.back()};
+ incoming="HISTO";ReadCommands();require(!g_replayActive,"fragmented command waits");
+ incoming="RY;2024-01-02;1704153600000\n";ReadCommands();require(g_replayActive,"fragmented replay command");
+ send_chunk=7; clock_step=1;
+ OnTimer();clock_step=0;require(g_replayTotal==1001,"timer drains multiple replay batches");
+ require(g_replayEventPending&&custom_events==1,"replay continuation queued without timer wait");
+ incoming="HISTORY_CAN";ReadCommands();require(g_replayActive,"fragmented cancel waits");
+ incoming="CEL\n";ReadCommands();require(!g_replayActive&&wire.find("HIST_CANCELLED\n")!=string::npos,"cancel acknowledgement");
+ long eventLong=0; double eventDouble=0; string eventName="DeltaORL.Replay";
+ OnChartEvent(CHARTEVENT_CUSTOM,eventLong,eventDouble,eventName);
+ require(!g_replayActive&&!g_replayEventPending,"queued event respects cancellation");
+ reset();source={tick(0)};g_cursorMs=source.back().time_msc;g_boundary={source.back()};g_ready=true;StartReplay("2024-01-02;1704153600000");
+ clock_step=1;OnTimer();clock_step=0;require(g_replayActive&&g_replayEventPending,"continuation scheduled");
+ OnChartEvent(CHARTEVENT_CUSTOM,eventLong,eventDouble,eventName);
+ require(!g_replayActive&&wire.find("HIST_READY;0\n")!=string::npos,"continuation drains without next timer");
+ reset();
+ for(long offset : {299999L,300000L,599999L,600000L,600000L,600001L}) {
+  auto t=tick(0);t.time_msc=replayStart+offset;t.time=t.time_msc/1000;t.flags=(source.size()%2)?4:2;source.push_back(t);
+ }
+ g_ready=true;StartReplay("2024-01-02;1704153600000");
+ for(int i=0;g_replayActive&&i<500;i++)SendReplayChunk();
+ LegacySideState expectedSide;ResetLegacySide(expectedSide);size_t found=0;
+ for(const auto& t:source){auto line=FormatTickLine(t,DetermineHistoricalSideLegacy(t,expectedSide),true);auto next=wire.find(line,found);require(next!=string::npos,"window boundary tick and order");found=next+line.size();}
+ require(g_replayTotal==6&&wire.find("HIST_READY;6\n")!=string::npos,"window boundary count");
+ reset();source={tick(0)};g_ready=true;copy_error=4403;StartReplay("2024-01-02;1704153600000");SendReplayChunk();
+ require(!g_replayActive&&g_ready&&wire.find("HIST_ERROR;")!=string::npos,"replay copy error keeps live session");
  reset();for(int i=0;i<200010;i++)source.push_back(tick(900000+i/3));
  require(BeginSession()&&g_sent==200000,"pipeline fixture");
- if(argc==2){std::ofstream output(argv[1]);output<<wire;}
+ if(argc>=2){std::ofstream output(argv[1]);output<<wire;}
  std::cout<<"PASS: production EA through MQL API shim; legacy parity, Bid, tick size, duplicates, ask-only, cursor, errors, reconnect, 200k cap\n";
  return 0;
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

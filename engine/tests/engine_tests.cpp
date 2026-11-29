@@ -54,6 +54,11 @@ int main() {
         a.process_tick(tick(181000, 1, std::numeric_limits<double>::infinity()));
         auto wrong = tick(181000, 1, 1); wrong.symbol = "OTHER"; a.process_tick(wrong);
         require(a.get_cumulative_delta() == 45, "Invalid ticks accepted");
+        ClusterAggregator paged("TEST", 1, 60);
+        for (int i = 0; i < 1501; ++i) paged.process_tick(tick(static_cast<int64_t>(i + 1) * 60000, 100, 1));
+        auto older = paged.serialize_snapshot_json(500, 1000);
+        require(older.find("\"time\":120") != std::string::npos && older.find("\"time\":30060") != std::string::npos && older.find("\"time\":30120") == std::string::npos, "Snapshot history page boundaries");
+        require(paged.serialize_snapshot_json(500, 1501).find("\"candles\":[]") != std::string::npos, "Snapshot page past history");
         ClusterAggregator sparse("TEST", 0.000001, 60);
         sparse.process_tick(tick(60000, 1, 1)); sparse.process_tick(tick(61000, 1000000, 1));
         require(!sparse.serialize_snapshot_json().empty(), "Sparse value area must finish without scanning gaps");

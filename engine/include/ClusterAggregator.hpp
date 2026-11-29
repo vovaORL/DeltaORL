@@ -19,7 +19,7 @@ public:
     void process_tick(const Tick& tick);
     void clear();
 
-    std::string serialize_snapshot_json(size_t max_candles = 100);
+    std::string serialize_snapshot_json(size_t max_candles = 100, size_t skip_latest = 0);
     std::string serialize_live_update_json();
     std::string serialize_profile_json();
 
@@ -28,6 +28,8 @@ public:
     int get_timeframe() const { std::lock_guard lock(mutex_); return timeframe_sec_; }
     double get_cumulative_delta() const { std::lock_guard lock(mutex_); return cumulative_delta_; }
     size_t get_candle_count();
+    Candle latest_candle();
+    void restore_completed(const std::vector<Candle>& candles);
 
 private:
     void aggregate_tick_internal(const Tick& tick);

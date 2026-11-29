@@ -264,6 +264,23 @@ size_t ClusterAggregator::get_candle_count() {
     return candles_.size();
 }
 
+Candle ClusterAggregator::latest_candle() {
+    std::lock_guard lock(mutex_);
+    if (candles_.empty()) return {};
+    update_candle_metrics(candles_.back());
+    return candles_.back();
+}
+
+void ClusterAggregator::restore_completed(const std::vector<Candle>& candles) {
+    std::lock_guard lock(mutex_);
+    candles_.assign(candles.begin(), candles.end());
+    tick_history_.clear();
+    cumulative_delta_ = candles_.empty() ? 0.0 : candles_.back().cvd;
+    history_base_delta_ = cumulative_delta_;
+    live_dirty_ = true;
+    last_published_time_ = 0;
+}
+
 void ClusterAggregator::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     candles_.clear();
@@ -308,7 +325,7 @@ static void serialize_candle_json(std::ostringstream& ss, const Candle& c) {
     ss << "]}";
 }
 
-std::string ClusterAggregator::serialize_snapshot_json(size_t max_candles) {
+std::string ClusterAggregator::serialize_snapshot_json(size_t max_candles, size_t skip_latest) {
     std::vector<Candle> copy;
     std::string symbol;
     double step, cvd;
@@ -316,8 +333,9 @@ std::string ClusterAggregator::serialize_snapshot_json(size_t max_candles) {
     {
         std::lock_guard lock(mutex_);
         if (!candles_.empty()) update_candle_metrics(candles_.back());
-        size_t start = candles_.size() > max_candles ? candles_.size() - max_candles : 0;
-        copy.assign(candles_.begin() + start, candles_.end());
+        size_t end = candles_.size() - std::min(skip_latest, candles_.size());
+        size_t start = end > max_candles ? end - max_candles : 0;
+        copy.assign(candles_.begin() + start, candles_.begin() + end);
         symbol = symbol_; step = tick_size_; cvd = cumulative_delta_; timeframe = timeframe_sec_;
     }
     std::ostringstream ss;

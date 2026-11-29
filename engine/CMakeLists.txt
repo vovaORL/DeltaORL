@@ -13,6 +13,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(SOURCES
     src/main.cpp
+    src/ReplayCache.cpp
     src/ClusterAggregator.cpp
     src/MT5Receiver.cpp
     src/MarketSimulator.cpp
@@ -49,4 +50,8 @@ if(BUILD_TESTING)
         target_link_options(engine_tests PRIVATE -static)
     endif()
     add_test(NAME engine_tests COMMAND engine_tests)
+    add_executable(replay_cache_tests tests/replay_cache_tests.cpp src/ReplayCache.cpp src/ClusterAggregator.cpp)
+    target_include_directories(replay_cache_tests PRIVATE include)
+    target_link_libraries(replay_cache_tests PRIVATE Threads::Threads)
+    add_test(NAME replay_cache_tests COMMAND replay_cache_tests)
 endif()

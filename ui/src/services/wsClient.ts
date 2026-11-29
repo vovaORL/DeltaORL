@@ -1,6 +1,8 @@
 import { Candle, LiveTick, DOMTuple, EngineStats, VolumeProfileLevel } from '../types';
 
 type MessageHandler<T> = (data: T) => void;
+type ReplayStatus = { position: number; total: number; time_msc: number; day_start: number; step_request_id?: number; load_request_id?: number };
+type ReplaySnapshot = { symbol: string; tick_size: number; timeframe: number; candles: Candle[]; replay_status?: ReplayStatus };
 
 export class WSClient {
   private ws: WebSocket | null = null;
@@ -8,6 +10,11 @@ export class WSClient {
   private reconnectTimer: number | null = null;
   private isConnected: boolean = false;
 
+  private onHistoryChunkHandlers: MessageHandler<{ symbol: string; timeframe: number; candles: Candle[]; replay: boolean }>[] = [];
+  private onReplaySnapshotHandlers: MessageHandler<ReplaySnapshot>[] = [];
+  private onReplayProgressHandlers: MessageHandler<{ minutes: number; source: number; received: number; elapsed_ms: number }>[] = [];
+  private onReplayStatusHandlers: MessageHandler<ReplayStatus>[] = [];
+  private onReplayErrorHandlers: MessageHandler<{ msg: string }>[] = [];
   private onSnapshotHandlers: MessageHandler<{ symbol: string; tick_size: number; timeframe: number; candles: Candle[] }>[] = [];
   private onCandleUpdateHandlers: MessageHandler<{ symbol: string; timeframe?: number; candles?: Candle[]; candle: Candle }>[] = [];
   private onTickHandlers: MessageHandler<LiveTick>[] = [];
@@ -76,6 +83,22 @@ export class WSClient {
       case 'error':
         this.onErrorHandlers.forEach(cb => cb(data));
         break;
+      case 'replay_snapshot':
+        this.onReplaySnapshotHandlers.forEach(cb => cb(data));
+        break;
+      case 'history_chunk':
+      case 'replay_history_chunk':
+        this.onHistoryChunkHandlers.forEach(cb => cb({ ...data, replay: data.type === 'replay_history_chunk' }));
+        break;
+      case 'replay_progress':
+        this.onReplayProgressHandlers.forEach(cb => cb(data));
+        break;
+      case 'replay_status':
+        this.onReplayStatusHandlers.forEach(cb => cb(data));
+        break;
+      case 'replay_error':
+        this.onReplayErrorHandlers.forEach(cb => cb(data));
+        break;
       case 'snapshot':
         this.onSnapshotHandlers.forEach(cb => cb(data));
         break;
@@ -111,6 +134,19 @@ export class WSClient {
       this.ws.send(JSON.stringify(obj));
     }
   }
+
+  public loadReplay(date: string, second: number, requestId: number) { this.send({ action: 'load_replay', date, second, request_id: requestId }); }
+  public cancelReplay() { this.send({ action: 'cancel_replay' }); }
+  public onReplayProgress(cb: MessageHandler<{ minutes: number; source: number; received: number; elapsed_ms: number }>) { return this.subscribe(this.onReplayProgressHandlers, cb); }
+  public replaySeek(second: number) { this.send({ action: 'replay_seek', second }); }
+  public replayCandleStep() { this.send({ action: 'replay_candle_step' }); }
+  public replayTimeframe(timeframe: number) { this.send({ action: 'replay_set_timeframe', timeframe }); }
+  public replayStep(count = 1, requestId = 0) { this.send({ action: 'replay_step', count, request_id: requestId }); }
+  public onReplaySnapshot(cb: MessageHandler<ReplaySnapshot>) { return this.subscribe(this.onReplaySnapshotHandlers, cb); }
+  public onReplayStatus(cb: MessageHandler<ReplayStatus>) { return this.subscribe(this.onReplayStatusHandlers, cb); }
+  public onReplayError(cb: MessageHandler<{ msg: string }>) { return this.subscribe(this.onReplayErrorHandlers, cb); }
+
+  public onHistoryChunk(cb: MessageHandler<{ symbol: string; timeframe: number; candles: Candle[]; replay: boolean }>) { return this.subscribe(this.onHistoryChunkHandlers, cb); }
 
   public getSnapshot() {
     this.send({ action: 'get_snapshot' });

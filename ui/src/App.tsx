@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Header } from './components/Header';
+import { History, Play, Pause, SkipForward, StepForward, ArrowRight, X } from 'lucide-react';
 import { FootprintChart } from './chart/FootprintChart';
 import { SettingsModal } from './components/SettingsModal';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
 
 import { mergeCandles } from './services/candles';
 import { wsService } from './services/wsClient';
+import { parseReplayTime, REPLAY_SPEEDS, ReplaySpeed } from './services/replay';
 import {
   Candle,
   EngineStats,
@@ -21,6 +23,29 @@ import {
 export const App: React.FC = () => {
   const streamRef = useRef({ symbol: 'EURUSD', timeframe: 60 });
   const [candles, setCandles] = useState<Candle[]>([]);
+  const [replayCandles, setReplayCandles] = useState<Candle[]>([]);
+  const [replayMode, setReplayMode] = useState(false);
+  const [replayPopoverOpen, setReplayPopoverOpen] = useState(false);
+  const replayPopoverRef = useRef<HTMLDivElement>(null);
+  const [replayDate, setReplayDate] = useState('');
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const replayPlayingRef = useRef(false);
+  const [replaySpeed, setReplaySpeed] = useState<ReplaySpeed>(1);
+  const replayRequestId = useRef(0);
+  const replayLoadId = useRef(0);
+  const replayLoadPending = useRef(false);
+  const replayPendingStep = useRef<number | null>(null);
+  const [replayTimeError, setReplayTimeError] = useState(false);
+  const updateReplayPlaying = (playing: boolean) => { replayPlayingRef.current = playing; setReplayPlaying(playing); };
+  const [replayLoading, setReplayLoading] = useState(false);
+  const [replayStatus, setReplayStatus] = useState({ position: 0, total: 0, time_msc: 0, day_start: 0 });
+  const [replayProgress, setReplayProgress] = useState({ minutes: 0, source: 0, received: 0, elapsed_ms: 0 });
+  const replayProgressAt = useRef(0);
+  const [replayError, setReplayError] = useState('');
+  const [replayTime, setReplayTime] = useState('00:00');
+  const [timelineSecond, setTimelineSecond] = useState(0);
+  const timelineDragging = useRef(false);
+  const [replayInfo, setReplayInfo] = useState({ symbol: '', timeframe: 60, tickSize: 0.0001 });
   const [stats, setStats] = useState<EngineStats | null>(null);
 
   const [currentSymbol, setCurrentSymbol] = useState<string>('EURUSD');
@@ -171,7 +196,7 @@ export const App: React.FC = () => {
     // 1. Connection status
     unsubscribers.push(wsService.onConnectionChange((connected) => {
       setIsConnected(connected);
-      if (!connected) setStats(null);
+      if (!connected) { replayPendingStep.current = null; setStats(null); setReplayLoading(false); updateReplayPlaying(false); setReplayError('З’єднання з ядром втрачено'); }
       if (connected) {
         try {
           const savedTf = parseInt(localStorage.getItem('deltaorl_timeframe') || '', 10);
@@ -180,6 +205,33 @@ export const App: React.FC = () => {
       }
     }));
 
+    unsubscribers.push(wsService.onReplaySnapshot(data => {
+      if (!data.replay_status || data.replay_status.load_request_id === undefined) {
+        if (replayLoadPending.current) { replayLoadPending.current = false; setReplayLoading(false); setReplayError('Оновіть і перезапустіть ядро для завантаження Replay.'); }
+        return;
+      }
+      if (data.replay_status.load_request_id !== replayLoadId.current) return;
+      const initialSnapshot = replayLoadPending.current;
+      replayLoadPending.current = false;
+      setReplayInfo({ symbol: data.symbol, timeframe: data.timeframe, tickSize: data.tick_size });
+      setReplayCandles(mergeCandles([], data.candles));
+      if (data.replay_status) {
+        setReplayStatus(data.replay_status);
+        if (!timelineDragging.current) setTimelineSecond(Math.max(0, Math.min(86399, Math.floor((data.replay_status.time_msc - data.replay_status.day_start) / 1000))));
+        if (initialSnapshot) setReplayTime(new Date(data.replay_status.time_msc).toISOString().slice(11, 16));
+      }
+      setReplayLoading(false);
+    }));
+    unsubscribers.push(wsService.onReplayProgress(data => { replayProgressAt.current = Date.now(); setReplayProgress(data); }));
+    unsubscribers.push(wsService.onReplayStatus(data => {
+      if (data.load_request_id !== replayLoadId.current || replayLoadPending.current) return;
+      if (data.step_request_id === replayPendingStep.current) replayPendingStep.current = null;
+      setReplayStatus(data);
+      if (!timelineDragging.current) setTimelineSecond(Math.max(0, Math.min(86399, Math.floor((data.time_msc - data.day_start) / 1000))));
+      if (data.position >= data.total) updateReplayPlaying(false);
+    }));
+    unsubscribers.push(wsService.onReplayError(data => { replayPendingStep.current = null; setReplayLoading(false); updateReplayPlaying(false); setReplayError(data.msg); }));
+
     // 2. Snapshot (Receives historical candles)
     unsubscribers.push(wsService.onSnapshot((data) => {
       streamRef.current = { symbol: data.symbol, timeframe: data.timeframe };
@@ -187,6 +239,15 @@ export const App: React.FC = () => {
       setTickSize(data.tick_size);
       setTimeframe(data.timeframe);
       setCandles(mergeCandles([], data.candles));
+    }));
+
+    unsubscribers.push(wsService.onHistoryChunk(data => {
+      if (data.replay) {
+        if (replayLoadPending.current) return;
+        setReplayCandles(previous => mergeCandles(previous, data.candles));
+      } else if (data.symbol === streamRef.current.symbol && data.timeframe === streamRef.current.timeframe) {
+        setCandles(previous => mergeCandles(previous, data.candles));
+      }
     }));
 
     // 3. Candle update (live 30 FPS updates)
@@ -225,15 +286,38 @@ export const App: React.FC = () => {
         setEaInstallStatus('Помилка: не знайдено папку MQL5/Experts у вказаному каталозі.');
       }
     }));
-    unsubscribers.push(wsService.onError(res => setLoadStatus(res.msg)));
+    unsubscribers.push(wsService.onError(res => { replayPendingStep.current = null; setLoadStatus(res.msg); setReplayLoading(false); updateReplayPlaying(false); setReplayError(res.msg); }));
     return () => unsubscribers.forEach(unsubscribe => unsubscribe());
   }, []);
+
+  useEffect(() => {
+    if (!replayLoading) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() - replayProgressAt.current > 75000) {
+        wsService.cancelReplay(); setReplayLoading(false); updateReplayPlaying(false);
+        setReplayError('Немає відповіді ядра протягом 75 секунд. Перевірте з’єднання та журнал MT5.');
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [replayLoading]);
+
+  useEffect(() => {
+    if (!replayMode || !replayPlaying || replayLoading) return;
+    const timer = window.setInterval(() => {
+      if (!replayPlayingRef.current || replayPendingStep.current !== null) return;
+      const requestId = ++replayRequestId.current;
+      replayPendingStep.current = requestId;
+      wsService.replayStep(replaySpeed === 'MAX' ? 8192 : replaySpeed, requestId);
+    }, replaySpeed === 'MAX' ? 16 : 100);
+    return () => window.clearInterval(timer);
+  }, [replayMode, replayPlaying, replayLoading, replaySpeed]);
 
   const handleSymbolChange = (sym: string) => {
     wsService.setSymbol(sym);
   };
 
   const handleTimeframeChange = (tf: number) => {
+    if (replayMode) { updateReplayPlaying(false); wsService.replayTimeframe(tf); return; }
     try {
       localStorage.setItem('deltaorl_timeframe', tf.toString());
     } catch (_) {}
@@ -246,15 +330,77 @@ export const App: React.FC = () => {
     wsService.setImbalance(ratio, minVol);
   };
 
-  const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+  useEffect(() => {
+    if (!replayPopoverOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!replayPopoverRef.current?.contains(event.target as Node)) setReplayPopoverOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setReplayPopoverOpen(false);
+    };
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [replayPopoverOpen]);
+
+  const handleReplayTimeSeek = () => {
+    const second = parseReplayTime(replayTime);
+    if (second === null) { setReplayTimeError(true); return; }
+    if (replayLoading || !replayMode || !replayStatus.total) return;
+    setReplayTimeError(false);
+    updateReplayPlaying(false);
+    wsService.replaySeek(second);
+  };
+
+  const displayedCandles = replayMode ? replayCandles : candles;
+  const latestCandle = displayedCandles.length > 0 ? displayedCandles[displayedCandles.length - 1] : null;
 
   return (
     <div className="app-container">
       {/* Top Navigation & Controls */}
       <Header
-        currentSymbol={currentSymbol}
+        replayControl={
+          <div className="replay-menu" ref={replayPopoverRef}>
+            <button className={`replay-trigger ${replayMode ? 'active' : ''}`} onClick={() => setReplayPopoverOpen(!replayPopoverOpen)} aria-expanded={replayPopoverOpen} aria-haspopup="dialog">
+              <History size={12} /> Replay
+            </button>
+            {replayPopoverOpen && <div className="replay-popover" role="dialog" aria-label="Historical Replay">
+              <div className="replay-popover-heading">
+                <div><strong>Historical Replay</strong><span>Історія ринку · UTC</span></div>
+                <button className="replay-icon-button" aria-label="Закрити" onClick={() => setReplayPopoverOpen(false)}><X size={14} /></button>
+              </div>
+              <div className="replay-fields">
+                <label>Дата<input type="date" value={replayDate} onChange={e => setReplayDate(e.target.value)} /></label>
+                <label>Час UTC<input type="text" inputMode="numeric" placeholder="HH:MM" maxLength={5} aria-label="Час Replay UTC" aria-invalid={replayTimeError} value={replayTime} onChange={e => { setReplayTime(e.target.value); setReplayTimeError(false); }} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleReplayTimeSeek(); } }} /></label>
+              </div>
+              <div className="replay-actions">
+                <button className="replay-primary" disabled={!replayDate || replayLoading || !isConnected} onClick={() => {
+                  const second = parseReplayTime(replayTime);
+                  if (second === null) { setReplayTimeError(true); return; }
+                  setReplayTimeError(false);
+                  replayLoadId.current += 1; replayLoadPending.current = true;
+                  replayProgressAt.current = Date.now(); setReplayMode(true); updateReplayPlaying(false); setReplayLoading(true); setReplayError('');
+                  setReplayCandles([]); setReplayStatus({ position: 0, total: 0, time_msc: 0, day_start: 0 }); setTimelineSecond(0); setReplayProgress({ minutes: 0, source: 0, received: 0, elapsed_ms: 0 }); wsService.loadReplay(replayDate, second, replayLoadId.current);
+                }}>Завантажити</button>
+                <button className="replay-secondary" disabled={replayLoading || !replayMode || !replayStatus.total} onClick={handleReplayTimeSeek}>Перейти <ArrowRight size={12} /></button>
+              </div>
+              {replayTimeError && <div className="replay-error" role="alert">Введіть час у форматі HH:MM (00:00–23:59 UTC).</div>}
+              {replayLoading && <div className="replay-progress" role="status">
+                <div className="replay-progress-label"><span>Завантаження історії</span><span>{replayProgress.minutes} / 1440 хв</span></div>
+                <progress max={1440} value={Math.min(1440, replayProgress.minutes)} />
+                <div className="replay-progress-details">MT5: {replayProgress.source} · Отримано: {replayProgress.received} · {Math.floor(replayProgress.elapsed_ms / 1000)} с</div>
+                <button className="replay-cancel" onClick={() => wsService.cancelReplay()}>Скасувати</button>
+              </div>}
+              {replayError && <div className="replay-error" role="alert">{replayError}</div>}
+            </div>}
+          </div>
+        }
+        currentSymbol={replayMode ? replayInfo.symbol || currentSymbol : currentSymbol}
         onOpenSymbolSearch={() => setIsSymbolSearchOpen(true)}
-        timeframe={timeframe}
+        timeframe={replayMode ? replayInfo.timeframe : timeframe}
         onTimeframeChange={handleTimeframeChange}
         clusterMode={clusterMode}
         onClusterModeChange={setClusterMode}
@@ -282,11 +428,30 @@ export const App: React.FC = () => {
         onSaveTemplate={(name) => handleSaveTemplate(name)}
       />
 
+      {replayMode && <div className="replay-toolbar">
+        <span className="replay-mode-label">REPLAY</span>
+        <button className="replay-toolbar-button" aria-label={replayPlaying ? 'Пауза' : 'Пуск'} title={replayPlaying ? 'Пауза' : 'Пуск'} disabled={replayLoading || replayStatus.position >= replayStatus.total} onClick={() => updateReplayPlaying(!replayPlaying)}>{replayPlaying ? <Pause size={13} /> : <Play size={13} />}</button>
+        <button className="replay-toolbar-button" aria-label="Крок по тіках" title="Крок по тіках" disabled={replayLoading || replayPlaying || replayStatus.position >= replayStatus.total} onClick={() => wsService.replayStep()}><StepForward size={13} /></button>
+        <button className="replay-toolbar-button" aria-label="Крок по свічці" title="Крок по свічці" disabled={replayLoading || replayPlaying || replayStatus.position >= replayStatus.total} onClick={() => wsService.replayCandleStep()}><SkipForward size={13} /></button>
+        <div className="replay-speeds" role="group" aria-label="Швидкість Replay">
+          {REPLAY_SPEEDS.map(speed => <button key={speed} className={replaySpeed === speed ? 'active' : ''} aria-pressed={replaySpeed === speed} onClick={() => setReplaySpeed(speed)}>{speed === 'MAX' ? speed : `${speed}×`}</button>)}
+        </div>
+        <input className="replay-timeline" type="range" aria-label="Часова шкала Replay UTC" min={0} max={86399} step={1} value={timelineSecond}
+          disabled={replayLoading || !replayStatus.total}
+          onPointerDown={() => { timelineDragging.current = true; updateReplayPlaying(false); }}
+          onChange={e => setTimelineSecond(Number(e.target.value))}
+          onPointerUp={e => { timelineDragging.current = false; wsService.replaySeek(Number(e.currentTarget.value)); }}
+          onKeyUp={e => wsService.replaySeek(Number(e.currentTarget.value))} />
+        <span className="replay-time">{new Date((replayStatus.day_start || 0) + timelineSecond * 1000).toISOString().slice(11, 19)} UTC</span>
+        <span className="replay-ticks">{replayLoading ? 'Завантаження…' : `Тік ${replayStatus.position} / ${replayStatus.total}`}</span>
+        <button className="replay-live" onClick={() => { if (replayLoading) wsService.cancelReplay(); setReplayMode(false); updateReplayPlaying(false); }}>LIVE</button>
+      </div>}
+
       {/* Main Full-Screen Footprint & Volume Workspace */}
       <div className="workspace-grid">
         <div style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
           {/* Simulator Notice when MT5 is not connected */}
-          {isConnected && !stats?.mt5_connected && (
+          {!replayMode && isConnected && !stats?.mt5_connected && (
             <div style={{
               position: 'absolute',
               top: '32px',
@@ -361,10 +526,11 @@ export const App: React.FC = () => {
           )}
 
           <FootprintChart
-            candles={candles}
-            tickSize={tickSize}
-            symbol={currentSymbol}
-            timeframe={timeframe}
+            candles={displayedCandles}
+            replayMode={replayMode}
+            tickSize={replayMode ? replayInfo.tickSize : tickSize}
+            symbol={replayMode ? replayInfo.symbol : currentSymbol}
+            timeframe={replayMode ? replayInfo.timeframe : timeframe}
             displayMode={clusterMode}
             showCVD={showCVD}
             showRSI={showRSI}
@@ -385,11 +551,11 @@ export const App: React.FC = () => {
           <span>СИМВОЛ: <strong style={{ color: '#FFFFFF' }}>{currentSymbol}</strong></span>
           <span>КРОК ЦІНИ: <strong style={{ color: '#CBD5E1' }}>{tickSize}</strong></span>
           <span>ТАЙМФРЕЙМ: <strong style={{ color: '#FFFFFF' }}>{timeframe < 60 ? `${timeframe}s` : (timeframe < 3600 ? `${Math.round(timeframe / 60)}m` : (timeframe < 86400 ? `${Math.round(timeframe / 3600)}H` : `${Math.round(timeframe / 86400)}D`))}</strong></span>
-          <span>СВІЧОК: <strong style={{ color: '#CBD5E1' }}>{candles.length}</strong></span>
+          <span>{replayMode ? 'СВІЧОК REPLAY' : 'СВІЧОК'}: <strong style={{ color: '#CBD5E1' }}>{displayedCandles.length}</strong></span>
           <span style={{ color: '#4A5568' }}>| Колесо: переміщення по історії | Ctrl+Колесо: масштаб кластерів | Права шкала: розтягування ціни</span>
         </div>
         <div className="footer-right" style={{ gap: '12px' }}>
-          <span>CVD: <strong style={{ color: stats && stats.cvd >= 0 ? '#FFFFFF' : '#94A3B8' }}>{stats?.cvd.toFixed(1) || '0.0'}</strong></span>
+          <span>CVD: <strong style={{ color: '#FFFFFF' }}>{replayMode ? (latestCandle?.cvd.toFixed(1) || '0.0') : (stats?.cvd.toFixed(1) || '0.0')}</strong></span>
           <span>C++ CORE: <strong style={{ color: isConnected ? '#FFFFFF' : '#64748B' }}>{isConnected ? 'ONLINE (127.0.0.1:9191)' : 'CONNECTING...'}</strong></span>
         </div>
       </footer>

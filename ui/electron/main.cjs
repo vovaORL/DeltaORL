@@ -58,6 +58,7 @@ function newerSources(directory, artifact) {
 }
 
 async function ensureBuild() {
+  if (process.env.DELTAORL_PACKAGED === '1') return;
   const root = path.resolve(__dirname, '../..');
   const engine = path.join(root, 'engine', engineName);
   const html = path.join(root, 'ui/dist/index.html');
@@ -86,7 +87,7 @@ async function ensureBuild() {
 
 async function ensureEngineRunning() {
   if (await portReady()) return;
-  const engineExe = path.join(__dirname, '../../engine', engineName);
+  const engineExe = process.env.DELTAORL_PACKAGED === '1' ? path.join(process.resourcesPath, 'engine', engineName) : path.join(__dirname, '../../engine', engineName);
   if (!fs.existsSync(engineExe)) throw new Error(`Missing engine/${engineName}. Run ${process.platform === 'win32' ? 'build.ps1' : 'build.sh'}.`);
   engineProcess = spawn(engineExe, process.platform === 'linux' ? ['--bridge'] : [], { cwd: path.dirname(engineExe), stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
   let launchError = null;

@@ -51,3 +51,5 @@ venv/
 
 # Native Linux engine
 engine/delta_engine
+
+release/

@@ -47,10 +47,11 @@ class MQLBridgeTests(unittest.TestCase):
                                          capture_output=True, text=True)
             self.assertEqual(compilation.returncode, 0, compilation.stderr)
             wire_path = directory / "fixture-wire.txt"
-            result = subprocess.run([str(binary), str(wire_path)], capture_output=True, text=True, timeout=30)
+            replay_wire_path = directory / "replay-wire.txt"
+            result = subprocess.run([str(binary), str(wire_path), str(replay_wire_path)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             print(result.stdout.strip())
-            # Feed the actual EA's generated 200k fixture into the unmodified native engine.
+            # Feed the actual EA's generated 300k replay fixture into the unmodified native engine.
             from test_integration import WS, free_port
             ws_port, mt5_port = free_port(), free_port()
             engine = subprocess.Popen([os.environ.get('DELTAORL_TEST_ENGINE', str(ROOT / 'build/delta_engine')), '--bridge',
@@ -80,6 +81,20 @@ class MQLBridgeTests(unittest.TestCase):
                                 for field in ('o', 'h', 'l', 'c'):
                                     self.assertAlmostEqual(bar[field], 1.10001, places=12)
                     ws.until(lambda d: d['type'] == 'stats' and not d['mt5_connected'])
+                with socket.create_connection(('127.0.0.1', mt5_port), timeout=20) as client:
+                    client.sendall(b"HIST_CAP;2\nHELLO;EURUSD;0.00001;5\nTICK;EURUSD;60000;1.1;1;1;1.1;1.10001;2\nREADY\n")
+                    ws.until(lambda d: d['type'] == 'snapshot' and d['symbol'] == 'EURUSD' and d['candles'])
+                    ws.send({'action': 'load_replay', 'date': '2024-01-02'})
+                    self.assertEqual(client.recv(1024), b'HISTORY;2024-01-02;1704153600000\n')
+                    client.sendall(replay_wire_path.read_bytes())
+                    ws.until(lambda d: d['type'] == 'replay_snapshot', seconds=30)
+                    status = ws.until(lambda d: d['type'] == 'replay_status', seconds=30)
+                    self.assertEqual(status['total'], 300005)
+                    ws.send({'action': 'replay_step'})
+                    data = ws.until(lambda d: d['type'] == 'replay_snapshot')
+                    self.assertEqual(data['candles'][0]['v'], 1)
+                    self.assertEqual(data['candles'][0]['quote_updates'], 2)
+                print('PASS: EA replay -> native engine, 300005 ticks, flags and count preserved')
                 print('PASS: EA fixture -> native engine, 200k Bid ticks, M1/M15/M1, full replay without mixing')
             finally:
                 if ws is not None:

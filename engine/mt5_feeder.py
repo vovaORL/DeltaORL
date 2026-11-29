@@ -196,7 +196,7 @@ class MT5DirectFeeder:
         else:
             return trade_tick_size if trade_tick_size > 0 else (point if point > 0 else 0.0001), digits
 
-    def emit_ticks(self, ticks, replay=False):
+    def emit_ticks(self, ticks, replay=False, historical=False):
         # The cursor includes the number of records at its timestamp. Distinct
         # trades sharing one millisecond must all survive inclusive MT5 queries.
         boundary = self.last_tick_time_msc
@@ -233,7 +233,7 @@ class MT5DirectFeeder:
             else:
                 side = 1 if price > self.last_price else -1
             self.last_price, self.last_side = price, side
-            lines.append(f"TICK;{self.current_symbol};{stamp};{price:.12g};{volume:.12g};{side};{bid:.12g};{ask:.12g};{flags}\n")
+            lines.append(f"{'HIST_TICK' if historical else 'TICK'};{self.current_symbol};{stamp};{price:.12g};{volume:.12g};{side};{bid:.12g};{ask:.12g};{flags}\n")
             if len(lines) >= 2000:
                 self.send_line("".join(lines))
                 lines.clear()
@@ -264,6 +264,7 @@ class MT5DirectFeeder:
         terminal, account = mt5.terminal_info(), mt5.account_info()
         broker = account.company if account else (terminal.company if terminal else "MT5")
         broker = broker.replace("\n", " ").replace("\r", " ")
+        self.send_line("HIST_CAP\n")
         self.send_line(f"INFO;{broker}\n")
         step, digits = self.get_cluster_tick_size(info.name, info)
         self.send_line(f"HELLO;{info.name};{step:.12g};{digits}\n")
@@ -303,6 +304,8 @@ class MT5DirectFeeder:
             if command == "SWITCH" and value:
                 target = value
                 reinitialize = True
+            elif command == "HISTORY":
+                self.send_history(value)
             elif command == "RELOAD":
                 reinitialize = True
             elif command == "PATH":
@@ -319,6 +322,27 @@ class MT5DirectFeeder:
                 self.init_symbol(target)
             else:
                 self.initialized = False
+
+    def send_history(self, date):
+        try:
+            if not self.initialized:
+                raise ValueError("MT5 не підключено")
+            start = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            ticks = mt5.copy_ticks_range(self.current_symbol, start, start + timedelta(days=1) - timedelta(milliseconds=1), mt5.COPY_TICKS_ALL)
+            if ticks is None:
+                raise ValueError(f"MT5: {mt5.last_error()}")
+            if len(ticks) > 200000:
+                raise ValueError("За цю дату понад 200000 тіків; завантаження перевищує ліміт")
+            saved = (self.last_tick_time_msc, self.ticks_at_cursor, self.last_price, self.last_side)
+            try:
+                self.last_tick_time_msc, self.ticks_at_cursor, self.last_price, self.last_side = 0, 0, 0, 1
+                self.emit_ticks(ticks, replay=True, historical=True)
+            finally:
+                self.last_tick_time_msc, self.ticks_at_cursor, self.last_price, self.last_side = saved
+            self.send_line("HIST_READY\n")
+        except (ValueError, OverflowError) as exc:
+            message = str(exc).replace(";", ",").replace("\n", " ")
+            self.send_line(f"HIST_ERROR;{message}\n")
 
     def poll(self):
         terminal = mt5.terminal_info()

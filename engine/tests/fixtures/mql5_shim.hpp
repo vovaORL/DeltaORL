@@ -15,15 +15,17 @@ template<class T> using Array = std::vector<T>;
 const int INVALID_HANDLE=-1, WHOLE_ARRAY=-1, CP_UTF8=65001;
 const int TICK_FLAG_BUY=32,TICK_FLAG_SELL=64,COPY_TICKS_ALL=0;
 const int SYMBOL_TRADE_TICK_SIZE=1,SYMBOL_CHART_MODE=2,SYMBOL_CHART_MODE_BID=0;
-const int FILE_WRITE=1,FILE_CSV=2,FILE_ANSI=4,FILE_SHARE_READ=8,ACCOUNT_COMPANY=0;
-const int INIT_PARAMETERS_INCORRECT=2,INIT_SUCCEEDED=0,BOOK_TYPE_BUY=1,BOOK_TYPE_SELL=2;
+const int FILE_WRITE=1,FILE_CSV=2,FILE_ANSI=4,FILE_SHARE_READ=8,ACCOUNT_COMPANY=0,ACCOUNT_SERVER=1;
+const int INIT_PARAMETERS_INCORRECT=2,INIT_SUCCEEDED=0,BOOK_TYPE_BUY=1,BOOK_TYPE_SELL=2,CHARTEVENT_CUSTOM=1000;
+int custom_events=0;
+bool EventChartCustom(long,int,long,double,const string&){++custom_events;return true;}
 string _Symbol="EURUSD";
 int _Digits=5,_Period=1;
 double _Point=.00001;
 struct MqlTick {long time=0; double bid=0,ask=0,last=0; ulong volume=0; long time_msc=0; unsigned flags=0; double volume_real=0;};
 struct MqlBookInfo {int type;double price,volume_real;ulong volume;};
 std::vector<MqlTick> source;
-string wire;
+string wire, incoming;
 int api_error=0,copy_error=0,send_budget=-1,send_chunk=10000000,copy_calls=0;
 bool connected=true,append_on_boundary=false,mutate_on_boundary=false;
 long latest_ms=0;
@@ -48,6 +50,7 @@ template<class...T> string StringFormat(string format,T...args){
 }
 string DoubleToString(double v,int digits){return StringFormat("%.*f",digits,v);}
 int StringToCharArray(const string&s,Array<uchar>&out,int,int,int){out.assign(s.begin(),s.end());out.push_back(0);return int(out.size());}
+long StringToInteger(const string&s){try{return std::stol(s);}catch(...){return 0;}}
 int StringLen(const string&s){return int(s.size());}
 int StringFind(const string&s,const string&part){auto p=s.find(part);return p==string::npos?-1:int(p);}
 string StringSubstr(const string&s,int from,int size=-1){return s.substr(from,size<0?string::npos:size);}
@@ -73,8 +76,8 @@ int SocketSend(int,const Array<uchar>&data,int count){
  int n=std::min(count,send_chunk);if(send_budget>0)n=std::min(n,send_budget);
  wire.append(data.begin(),data.begin()+n);if(send_budget>0)send_budget-=n;return n;
 }
-unsigned SocketIsReadable(int){return 0;}
-int SocketRead(int,Array<uchar>&,int,int){return 0;}
+unsigned SocketIsReadable(int){return unsigned(incoming.size());}
+int SocketRead(int,Array<uchar>&out,int count,int){int n=std::min(count,int(incoming.size()));out.assign(incoming.begin(),incoming.begin()+n);incoming.erase(0,n);return n;}
 int FileOpen(const string&,int,char,int){return 1;}
 template<class...T> void Print(T...){ }
 template<class...T> unsigned FileWrite(int,T...values){std::ostringstream s;((s<<values<<'|'),...);events.push_back(s.str());return 1;}
@@ -82,7 +85,8 @@ void FileFlush(int){} void FileClose(int){}
 bool IsStopped(){return false;}
 long TimeLocal(){return 1000;}
 ulong GetMicrosecondCount(){static ulong n=0;return ++n;}
-ulong GetTickCount64(){return 999999;}
+ulong clock_step=0, clock_value=999999;
+ulong GetTickCount64(){clock_value+=clock_step;return clock_value;}
 long ChartID(){return 1;}
 bool SymbolSelect(const string&,bool){return true;}
 bool ChartSetSymbolPeriod(int,const string&,int){return true;}

@@ -121,6 +121,9 @@ bool MT5FileReader::install_ea(const std::string& terminal_path, std::string& ou
         auto destination = data / "MQL5" / "Experts" / "DeltaORL" / "DeltaBridge.mq5";
         std::filesystem::create_directories(destination.parent_path());
         std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing);
+        auto core = source.parent_path() / "DeltaBridgeCore.mqh";
+        if (!std::filesystem::is_regular_file(core)) return false;
+        std::filesystem::copy_file(core, destination.parent_path() / core.filename(), std::filesystem::copy_options::overwrite_existing);
         auto compiled = source; compiled.replace_extension(".ex5");
         if (std::filesystem::is_regular_file(compiled) && std::filesystem::last_write_time(compiled) >= std::filesystem::last_write_time(source)) {
             auto compiled_destination = destination; compiled_destination.replace_extension(".ex5");

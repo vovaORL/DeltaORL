@@ -93,8 +93,11 @@ class WS:
 class IntegrationTests(unittest.TestCase):
     def setUp(self):
         self.mt5_port, self.ws_port = free_port(), free_port()
-        self.args = [str(ROOT / "build" / ("delta_engine.exe" if os.name == "nt" else "delta_engine")), "--no-feeder", "--no-demo", "--mt5-port", str(self.mt5_port), "--ws-port", str(self.ws_port)]
-        self.process = subprocess.Popen(self.args, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.args = [os.environ.get("DELTAORL_TEST_ENGINE", str(ROOT / "build" / ("delta_engine.exe" if os.name == "nt" else "delta_engine"))), "--no-feeder", "--no-demo", "--mt5-port", str(self.mt5_port), "--ws-port", str(self.ws_port)]
+        self.cache_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.cache_dir.cleanup)
+        env = dict(os.environ, DELTAORL_REPLAY_CACHE_DIR=self.cache_dir.name)
+        self.process = subprocess.Popen(self.args, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.clients = []
         for _ in range(100):
             if self.process.poll() is not None:
@@ -120,6 +123,304 @@ class IntegrationTests(unittest.TestCase):
         sock = socket.create_connection(("127.0.0.1", self.mt5_port), timeout=5)
         self.addCleanup(sock.close)
         return sock
+
+    def test_replay_disk_cache_and_integrity(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHIST_IDENTITY;Broker;Server-A\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        start = 1704153600000
+        def load():
+            self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        load()
+        self.assertIn(b"HISTORY;2024-01-02;", sock.recv(1024))
+        sock.sendall((f"HIST_BEGIN;{start};{start+86399999};3\n"
+                      f"HIST_TICK;TEST;{start};10.123456789;1;1;10.1;10.2;2\n"
+                      f"HIST_TICK;TEST;{start+1};11.234567891;2;-1;11.2;11.3;2\n"
+                      f"HIST_TICK;TEST;{start+60000};12.345678912;1;1;12.3;12.4;4\n"
+                      "HIST_END;3\nHIST_READY;3\n").encode())
+        self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        self.ws.send({"action": "replay_seek", "second": 60})
+        original = self.ws.until(lambda d: d["type"] == "replay_snapshot")["candles"]
+        files = list(Path(self.cache_dir.name).glob("*.ticks"))
+        self.assertEqual(len(files), 1)
+        load()
+        self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        sock.settimeout(.2)
+        with self.assertRaises(TimeoutError): sock.recv(1024)
+        self.ws.send({"action": "replay_seek", "second": 60})
+        cached = self.ws.until(lambda d: d["type"] == "replay_snapshot")["candles"]
+        self.assertEqual(original, cached)
+        data = bytearray(files[0].read_bytes()); data[-10] ^= 1; files[0].write_bytes(data)
+        sock.settimeout(5)
+        load()
+        self.assertIn(b"HISTORY;2024-01-02;", sock.recv(1024))
+        sock.sendall(f"HIST_BEGIN;{start};{start+59999};1\nHIST_END;1\n".encode())
+        self.ws.until(lambda d: d["type"] == "replay_error")
+        self.assertEqual(sock.recv(1024), b"HISTORY_CANCEL\n")
+        sock.sendall(b"HIST_CANCELLED\n")
+        self.assertEqual(files[0].read_bytes(), data)
+
+    def test_replay_keeps_live_history_separate(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;2;1;9.99;10.01\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        self.assertEqual(sock.recv(1024), b"HISTORY;2024-01-02\n")
+        sock.sendall(b"HIST_TICK;TEST;120000;20;1;1;19.99;20.01\nHIST_TICK;TEST;120001;21;1;1;20.99;21.01\nHIST_READY\n")
+        snapshot = self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        self.assertEqual(snapshot["candles"][0]["c"], 20)
+        self.ws.send({"action": "replay_step"})
+        snapshot = self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        self.assertEqual(snapshot["candles"][0]["c"], 21)
+        self.ws.send({"action": "get_snapshot"})
+        snapshot = self.ws.until(lambda d: d["type"] == "snapshot")
+        self.assertEqual(snapshot["candles"][0]["c"], 10)
+
+    def test_mql_replay_chunks_validate_and_preserve_live(self):
+        sock = self.source()
+        sock.settimeout(20)
+        sock.sendall(b"HIST_CAP;2\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        self.assertEqual(sock.recv(1024), b"HISTORY;2024-01-02;1704153600000\n")
+        start = 1704153600000
+        sock.sendall(f"HIST_BEGIN;{start};{start + 59999};200002\n".encode())
+        bid = f"HIST_TICK;TEST;{start};20;1;1;20;20.01;2\n".encode()
+        ask = f"HIST_TICK;TEST;{start};20;1;1;20;20.01;4\n".encode()
+        for _ in range(200): sock.sendall(bid * 500 + ask * 500)
+        sock.sendall(bid + ask + b"HIST_END;200002\n")
+        sock.sendall(b"TICK;TEST;60001;11;1;1;11;11.01;2\n")
+        sock.sendall(f"HIST_BEGIN;{start + 60000};{start + 86400000 - 1};0\nHIST_END;0\nHIST_READY;200002\n".encode())
+        self.ws.until(lambda d: d["type"] == "replay_snapshot", seconds=30)
+        status = self.ws.until(lambda d: d["type"] == "replay_status", seconds=30)
+        self.assertEqual(status["total"], 200002)
+        self.ws.send({"action": "replay_step"})
+        snapshot = self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        self.assertEqual(snapshot["candles"][0]["v"], 2)
+        self.ws.send({"action": "get_snapshot"})
+        live = self.ws.until(lambda d: d["type"] == "snapshot")
+        self.assertEqual(live["candles"][0]["c"], 11)
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        sock.recv(1024)
+        sock.sendall(f"HIST_BEGIN;{start};{start + 59999};2\n".encode() + bid + b"HIST_END;2\n")
+        self.ws.until(lambda d: d["type"] == "replay_error")
+        self.assertEqual(sock.recv(1024), b"HISTORY_CANCEL\n")
+        sock.sendall(b"HIST_CANCELLED\n")
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        sock.recv(1024)
+        sock.sendall(f"HIST_BEGIN;{start};{start + 59999};2\n".encode() +
+                     f"HIST_TICK;TEST;{start + 1};20;1;1;20;20.01;2\n".encode() + bid)
+        self.ws.until(lambda d: d["type"] == "replay_error")
+
+    def test_replay_batch_matches_individual_steps_and_seek_has_no_future(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        self.assertIn(b"HISTORY;2024-01-02;", sock.recv(1024))
+        start = 1704153600000
+        rows = [(0, 10, 1, 2), (1000, 11, -1, 2), (2000, 9, 1, 4),
+                (60000, 12, 1, 2), (61000, 13, -1, 2), (120000, 14, 1, 2)]
+        wire = f"HIST_BEGIN;{start};{start+86399999};{len(rows)}\n"
+        for offset, price, side, flags in rows:
+            wire += f"HIST_TICK;TEST;{start+offset};{price};1;{side};{price};{price+0.01};{flags}\n"
+        sock.sendall((wire + f"HIST_END;{len(rows)}\nHIST_READY;{len(rows)}\n").encode())
+        self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        for _ in range(4):
+            self.ws.send({"action": "replay_step"})
+            individual = self.ws.until(lambda d: d["type"] == "replay_snapshot")["candles"]
+        self.ws.send({"action": "replay_seek", "second": 0})
+        self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        self.ws.send({"action": "replay_step", "count": 4, "request_id": 42})
+        batched = self.ws.until(lambda d: d["type"] == "replay_snapshot")["candles"]
+        status = self.ws.until(lambda d: d["type"] == "replay_status" and d.get("step_request_id") == 42)
+        self.assertEqual(status["position"], 5)
+        self.assertEqual(individual, batched)
+        self.ws.send({"action": "replay_seek", "second": 60})
+        candles = self.ws.until(lambda d: d["type"] == "replay_snapshot")["candles"]
+        self.assertEqual(len(candles), 2)
+        self.assertEqual(candles[-1]["c"], 12)
+        self.ws.send({"action": "replay_step", "count": 9000})
+        self.ws.until(lambda d: d["type"] == "error")
+
+    def test_replay_initial_time_from_source_and_cache(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHIST_IDENTITY;Broker;InitialTime\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        start = 1704153600000
+        target = start + 52200000
+        rows = [(target - 60000, 10), (target, 11), (target + 1, 99)]
+        self.ws.send({"action": "load_replay", "date": "2024-01-02", "second": 52200, "request_id": 71})
+        self.assertIn(b"HISTORY;2024-01-02;", sock.recv(1024))
+        wire = f"HIST_BEGIN;{start};{start+86399999};{len(rows)}\n"
+        for stamp, price in rows:
+            wire += f"HIST_TICK;TEST;{stamp};{price};1;1;{price};{price+0.01};2\n"
+        sock.sendall((wire + "HIST_END;3\nHIST_READY;3\n").encode())
+        first = self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        status = self.ws.until(lambda d: d["type"] == "replay_status")
+        self.assertEqual(first["replay_status"], {k: v for k, v in status.items() if k != "type"})
+        self.assertEqual(status["load_request_id"], 71)
+        self.assertEqual((status["position"], status["total"], status["time_msc"]), (2, 3, target))
+        self.assertEqual(first["candles"][-1]["c"], 11)
+        self.ws.send({"action": "load_replay", "date": "2024-01-02", "second": 52200, "request_id": 72})
+        cached = self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        status = self.ws.until(lambda d: d["type"] == "replay_status")
+        self.assertEqual(cached["replay_status"]["load_request_id"], 72)
+        self.assertEqual(cached["candles"], first["candles"])
+        self.assertEqual((status["position"], status["time_msc"]), (2, target))
+        sock.settimeout(.2)
+        with self.assertRaises(TimeoutError): sock.recv(1024)
+
+    def test_replay_midnight_starts_at_first_tick_without_future_data(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHIST_IDENTITY;Broker;Midnight\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        start = 1704153600000
+        first_tick = start + 3600123
+        def load(request_id):
+            self.ws.send({"action": "load_replay", "date": "2024-01-02", "second": 0, "request_id": request_id})
+        load(81)
+        self.assertIn(b"HISTORY;2024-01-02;", sock.recv(1024))
+        sock.sendall((f"HIST_BEGIN;{start};{start+86399999};3\n"
+                      f"HIST_TICK;TEST;{first_tick};10;1;1;10;10.01;2\n"
+                      f"HIST_TICK;TEST;{first_tick};99;1;1;99;99.01;2\n"
+                      f"HIST_TICK;TEST;{first_tick+1};88;1;1;88;88.01;2\n"
+                      "HIST_END;3\nHIST_READY;3\n").encode())
+        snapshot = self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        status = self.ws.until(lambda d: d["type"] == "replay_status")
+        self.assertEqual((status["position"], status["total"], status["time_msc"]), (1, 3, first_tick))
+        self.assertEqual(snapshot["replay_status"]["load_request_id"], 81)
+        self.assertEqual((snapshot["candles"][0]["o"], snapshot["candles"][0]["c"], snapshot["candles"][0]["v"]), (10, 10, 1))
+        load(82)
+        cached = self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        cached_status = self.ws.until(lambda d: d["type"] == "replay_status")
+        self.assertEqual(cached["candles"], snapshot["candles"])
+        self.assertEqual((cached_status["position"], cached_status["time_msc"], cached_status["load_request_id"]), (1, first_tick, 82))
+        sock.settimeout(.2)
+        with self.assertRaises(TimeoutError): sock.recv(1024)
+
+    def test_replay_seek_and_candle_step_preserve_prefix(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        self.assertIn(b"HISTORY;2024-01-02;", sock.recv(1024))
+        start = 1704153600000
+        rows = [(0, 10, 1, 2), (0, 11, -1, 2), (1000, 9, 1, 4),
+                (60000, 12, 1, 2), (61000, 13, -1, 2), (120000, 14, 1, 2)]
+        wire = f"HIST_BEGIN;{start};{start+86399999};{len(rows)}\n"
+        for offset, price, side, flags in rows:
+            wire += f"HIST_TICK;TEST;{start+offset};{price};1;{side};{price};{price+0.01};{flags}\n"
+        wire += f"HIST_END;{len(rows)}\nHIST_READY;{len(rows)}\n"
+        sock.sendall(wire.encode())
+        self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        def request(action, **values):
+            self.ws.send({"action": action, **values})
+            return self.ws.until(lambda d: d["type"] == "replay_snapshot")["candles"]
+        bars = request("replay_seek", second=60)
+        self.assertEqual(len(bars), 2)
+        self.assertEqual(tuple(bars[0][k] for k in ("o", "h", "l", "c", "v", "d", "cvd")), (10, 11, 9, 9, 2, 0, 0))
+        self.assertEqual(tuple(bars[1][k] for k in ("o", "c", "v", "d", "cvd")), (12, 12, 1, 1, 1))
+        bars = request("replay_candle_step")
+        self.assertEqual(len(bars), 2)
+        self.assertEqual(tuple(bars[1][k] for k in ("o", "h", "l", "c", "v", "d", "cvd")), (12, 13, 12, 13, 2, 0, 0))
+        bars = request("replay_seek", second=0)
+        self.assertEqual(len(bars), 1)
+        self.assertEqual(tuple(bars[0][k] for k in ("o", "h", "l", "c", "v", "d", "cvd")), (10, 11, 10, 11, 2, 0, 0))
+        bars = request("replay_seek", second=120)
+        self.assertEqual(len(bars), 3)
+        self.assertEqual((bars[-1]["c"], bars[-1]["cvd"]), (14, 1))
+        bars = request("replay_set_timeframe", timeframe=120)
+        self.assertEqual(len(bars), 2)
+        self.assertEqual(tuple(bars[0][k] for k in ("o", "h", "l", "c", "v", "d", "cvd")), (10, 13, 9, 13, 4, 0, 0))
+        bars = request("replay_seek", second=60)
+        self.assertEqual(len(bars), 1)
+        self.assertEqual(tuple(bars[0][k] for k in ("o", "h", "l", "c", "v", "d", "cvd")), (10, 12, 9, 12, 3, 1, 1))
+        self.ws.send({"action": "get_snapshot"})
+        live = self.ws.until(lambda d: d["type"] == "snapshot")
+        self.assertEqual(live["candles"][0]["c"], 10)
+
+    def test_replay_seek_within_large_candle_uses_prefix_checkpoint(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        sock.recv(1024)
+        start = 1704153600000
+        sock.sendall(f"HIST_BEGIN;{start};{start+86399999};20000\n".encode())
+        for chunk in range(20):
+            lines = []
+            for i in range(chunk * 1000, (chunk + 1) * 1000):
+                price = 10 + (i % 3) * .01
+                lines.append(f"HIST_TICK;TEST;{start+i*2};{price:.2f};1;1;{price:.2f};{price+.01:.2f};{2 if i % 2 == 0 else 4}\n")
+            sock.sendall(''.join(lines).encode())
+        sock.sendall(b"HIST_END;20000\nHIST_READY;20000\n")
+        self.ws.until(lambda d: d["type"] == "replay_snapshot")
+        for second, volume, close in [(20, 5001, 10.01), (10, 2501, 10.02), (20, 5001, 10.01)]:
+            self.ws.send({"action": "replay_seek", "second": second})
+            bars = self.ws.until(lambda d: d["type"] == "replay_snapshot")["candles"]
+            self.assertEqual(len(bars), 1)
+            self.assertEqual(bars[0]["quote_updates"], second * 500 + 1)
+            self.assertEqual((bars[0]["v"], bars[0]["cvd"]), (volume, volume))
+            self.assertAlmostEqual(bars[0]["c"], close)
+
+    def test_replay_seek_cvd_after_more_than_live_tick_buffer(self):
+        sock = self.source()
+        sock.settimeout(30)
+        sock.sendall(b"HIST_CAP;2\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        sock.recv(1024)
+        start = 1704153600000
+        sock.sendall(f"HIST_BEGIN;{start};{start+86399999};300003\n".encode())
+        for minute in range(3):
+            tick = f"HIST_TICK;TEST;{start+minute*60000};10;1;1;10;10.01;2\n".encode()
+            for _ in range(100): sock.sendall(tick * 1000)
+            sock.sendall(tick)
+        sock.sendall(b"HIST_END;300003\nHIST_READY;300003\n")
+        self.ws.until(lambda d: d["type"] == "replay_snapshot", seconds=30)
+        for second, expected in [(120, 300003), (60, 200002), (0, 100001), (120, 300003)]:
+            self.ws.send({"action": "replay_seek", "second": second})
+            bars = self.ws.until(lambda d: d["type"] == "replay_snapshot", seconds=30)["candles"]
+            self.assertEqual(bars[-1]["cvd"], expected)
+            self.assertEqual(len(bars), second // 60 + 1)
+
+    def test_replay_progress_and_cancel_keeps_live(self):
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        self.assertIn(b"HISTORY;2024-01-02;", sock.recv(1024))
+        self.ws.until(lambda d: d["type"] == "replay_progress")
+        start = 1704153600000
+        sock.sendall(f"HIST_BEGIN;{start};{start + 59999};1\nHIST_TICK;TEST;{start};20;1;1;20;20.01;2\nHIST_END;1\n".encode())
+        progress = self.ws.until(lambda d: d["type"] == "replay_progress" and d["minutes"] == 1, seconds=4)
+        self.assertEqual((progress["source"], progress["received"]), (1, 1))
+        self.ws.send({"action": "cancel_replay"})
+        self.ws.until(lambda d: d["type"] == "replay_error" and "скасовано" in d["msg"])
+        self.assertEqual(sock.recv(1024), b"HISTORY_CANCEL\n")
+        sock.sendall(b"HIST_CANCELLED\nTICK;TEST;60001;11;1;1;11;11.01;2\n")
+        self.ws.send({"action": "get_snapshot"})
+        live = self.ws.until(lambda d: d["type"] == "snapshot" and d["candles"] and d["candles"][0]["c"] == 11)
+        self.assertEqual(live["candles"][0]["v"], 2)
+
+    def test_replay_no_progress_times_out(self):
+        self.process.terminate(); self.process.wait(timeout=5); self.process.stderr.close()
+        self.process = subprocess.Popen(self.args, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        env={**os.environ, "DELTAORL_REPLAY_TIMEOUT_MS": "400"})
+        for _ in range(100):
+            try:
+                self.ws = WS(self.ws_port); self.clients.append(self.ws); break
+            except OSError:
+                time.sleep(.03)
+        sock = self.source()
+        sock.sendall(b"HIST_CAP;2\nHELLO;TEST;0.01;2\nTICK;TEST;60000;10;1;1;9.99;10.01;2\nREADY\n")
+        self.ws.until(lambda d: d["type"] == "snapshot" and d["symbol"] == "TEST" and d["candles"])
+        self.ws.send({"action": "load_replay", "date": "2024-01-02"})
+        self.assertIn(b"HISTORY;", sock.recv(1024))
+        error = self.ws.until(lambda d: d["type"] == "replay_error", seconds=4)
+        self.assertIn("не передає", error["msg"])
+        self.assertEqual(sock.recv(1024), b"HISTORY_CANCEL\n")
 
     def test_history_rollover_dom_tps_and_recovery(self):
         sock = self.source()
@@ -324,7 +625,10 @@ class LinuxPlatformTests(unittest.TestCase):
         self.ws.send({"action": "install_ea", "path": str(self.installation / "terminal64.exe")})
         result = self.ws.until(lambda d: d["type"] == "install_ea_result")
         self.assertTrue(result["success"])
-        self.assertEqual(Path(result["destination"]).read_bytes(), (ROOT / "mql5/DeltaBridge.mq5").read_bytes())
+        destination = Path(result["destination"])
+        self.assertEqual(destination.read_bytes(), (ROOT / "mql5/DeltaBridge.mq5").read_bytes())
+        self.assertEqual((destination.parent / "DeltaBridgeCore.mqh").read_bytes(), (ROOT / "mql5/DeltaBridgeCore.mqh").read_bytes())
+        self.assertEqual(destination.with_suffix(".ex5").read_bytes(), (ROOT / "mql5/DeltaBridge.ex5").read_bytes())
 
 
 if __name__ == "__main__":
