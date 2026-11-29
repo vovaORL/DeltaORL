@@ -3,6 +3,7 @@ import { ClusterDisplayMode, EngineStats, ChartTemplate, BUILTIN_TEMPLATES } fro
 import { BarChart2, Activity, Layers, Sliders, AlignVerticalJustifyStart, BarChart3, FolderOpen, Search, ChevronDown, Clock, Palette, Bookmark, Check } from 'lucide-react';
 
 interface HeaderProps {
+  replayControl?: React.ReactNode;
   currentSymbol: string;
   onOpenSymbolSearch: () => void;
   timeframe: number;
@@ -79,6 +80,7 @@ const ALL_TIMEFRAMES = [
 ];
 
 export const Header: React.FC<HeaderProps> = ({
+  replayControl,
   currentSymbol,
   onOpenSymbolSearch,
   timeframe,
@@ -328,7 +330,7 @@ export const Header: React.FC<HeaderProps> = ({
         <button
           className={`header-toggle-btn ${showVerticalVolume ? 'active' : ''}`}
           onClick={onToggleVerticalVolume}
-          title="Вертикальний об'єм свічок з поділом на покупців і продавців"
+          title="Тиковий обсяг свічок з евристичним поділом Buy/Sell"
         >
           <AlignVerticalJustifyStart size={10} />
           <span>ОБ'ЄМ</span>
@@ -382,6 +384,7 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Right: Status & Settings (Ultra Compact & Emblem Palette) */}
       <div className="header-right">
+        {replayControl}
         {/* MT5 Status */}
         <div
           className="status-pill"
@@ -391,7 +394,7 @@ export const Header: React.FC<HeaderProps> = ({
         >
           <span className={`status-dot ${stats?.mt5_connected ? 'online' : (isConnected ? 'sim' : 'offline')}`}></span>
           <span style={{ color: stats?.mt5_connected ? '#FFFFFF' : '#8E9CAE' }}>
-            {stats?.mt5_connected ? 'MT5: LIVE' : (isConnected ? 'SIMULATOR' : 'OFFLINE')}
+            {stats?.mt5_connected ? 'MT5: LIVE' : (isConnected ? (stats?.demo ? 'SIMULATOR' : `MT5: ${stats?.mt5_status || 'Connecting'}`) : 'MT5: Disconnected')}
           </span>
         </div>
 

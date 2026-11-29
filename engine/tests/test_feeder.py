@@ -29,6 +29,22 @@ class FeederTests(unittest.TestCase):
         f.emit_ticks([tick(1000), tick(1001), tick(1001)])
         f.send_line.assert_not_called()
 
+    def test_history_preserves_live_cursor_and_reports_empty_or_error(self):
+        f = self.make_feeder()
+        f.initialized = True
+        f.last_tick_time_msc, f.ticks_at_cursor, f.last_price, f.last_side = 9000, 2, 1.4, -1
+        api = Mock()
+        api.copy_ticks_range.return_value = [tick(1000), tick(1000)]
+        with unittest.mock.patch.object(feeder_module, "mt5", api):
+            f.send_history("2024-01-02")
+        self.assertEqual((f.last_tick_time_msc, f.ticks_at_cursor, f.last_price, f.last_side), (9000, 2, 1.4, -1))
+        self.assertEqual(f.send_line.call_args_list[0].args[0].count("HIST_TICK;"), 2)
+        self.assertEqual(f.send_line.call_args_list[-1].args[0], "HIST_READY\n")
+        f.send_line.reset_mock()
+        with unittest.mock.patch.object(feeder_module, "mt5", api):
+            f.send_history("invalid")
+        self.assertTrue(f.send_line.call_args.args[0].startswith("HIST_ERROR;"))
+
     def test_socket_failure_closes_and_reconnects(self):
         f = feeder_module.MT5DirectFeeder()
         sock = Mock()

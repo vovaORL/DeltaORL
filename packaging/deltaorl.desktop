@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DeltaORL
+Comment=Forex volume and cluster terminal
+Exec=deltaorl
+Icon=deltaorl
+Categories=Office;Finance;
+Terminal=false
+StartupWMClass=DeltaORL
